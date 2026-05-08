@@ -1,6 +1,6 @@
 # FlightStream OpenSky — Pipeline Streaming Temps Réel
 
-Projet BAC+5 Data Engineering : pipeline streaming **sans météo** basé sur l'API publique **OpenSky Network**.
+Projet BAC+5 Data Engineering : pipeline streaming basé sur l'API publique **OpenSky Network**.
 
 ## Objectif
 
