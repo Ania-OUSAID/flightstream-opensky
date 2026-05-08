@@ -1,0 +1,158 @@
+services:
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: flightstream-kafka
+    hostname: kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://kafka:9092,CONTROLLER://kafka:9093,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 90s
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: flightstream-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    env_file: .env
+    command: >
+      bash -c '
+        echo "Creating Kafka topics";
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic raw_events --partitions ${KAFKA_TOPIC_PARTITIONS:-3} --replication-factor ${KAFKA_TOPIC_REPLICATION_FACTOR:-1} --config retention.ms=${KAFKA_RETENTION_MS:-604800000};
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic silver_events --partitions ${KAFKA_TOPIC_PARTITIONS:-3} --replication-factor ${KAFKA_TOPIC_REPLICATION_FACTOR:-1} --config retention.ms=${KAFKA_RETENTION_MS:-604800000};
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic gold_output --partitions ${KAFKA_TOPIC_PARTITIONS:-3} --replication-factor ${KAFKA_TOPIC_REPLICATION_FACTOR:-1} --config retention.ms=${KAFKA_RETENTION_MS:-604800000};
+        kafka-topics --bootstrap-server kafka:9092 --list;
+      '
+    restart: "no"
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: flightstream-postgres
+    ports:
+      - "5432:5432"
+    env_file: .env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-flightstream}
+      POSTGRES_USER: ${POSTGRES_USER:-flightstream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flightstream}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flightstream} -d ${POSTGRES_DB:-flightstream}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  jobmanager:
+    build:
+      context: .
+      dockerfile: docker/flink/Dockerfile
+    container_name: flightstream-flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        parallelism.default: 2
+        taskmanager.numberOfTaskSlots: 4
+    volumes:
+      - ./src/flink_jobs:/opt/flink/usrlib/flink_jobs:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  taskmanager:
+    build:
+      context: .
+      dockerfile: docker/flink/Dockerfile
+    container_name: flightstream-flink-taskmanager
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        parallelism.default: 2
+        taskmanager.numberOfTaskSlots: 4
+    volumes:
+      - ./src/flink_jobs:/opt/flink/usrlib/flink_jobs:ro
+    depends_on:
+      - jobmanager
+
+  airflow:
+    build:
+      context: .
+      dockerfile: docker/airflow/Dockerfile
+    container_name: flightstream-airflow
+    env_file: .env
+    ports:
+      - "8080:8080"
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      AIRFLOW_HOME: /opt/airflow
+      PYTHONPATH: /opt/airflow/project
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./:/opt/airflow/project:rw
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      jobmanager:
+        condition: service_started
+    command: >
+      bash -c "
+        airflow db migrate &&
+        airflow users create \
+          --username $${AIRFLOW_ADMIN_USERNAME:-admin} \
+          --password $${AIRFLOW_ADMIN_PASSWORD:-admin} \
+          --firstname Admin \
+          --lastname FlightStream \
+          --role Admin \
+          --email $${AIRFLOW_ADMIN_EMAIL:-admin@example.com} || true &&
+        airflow standalone
+      "
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: docker/dashboard/Dockerfile
+    container_name: flightstream-dashboard
+    env_file: .env
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./dashboard:/app:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: streamlit run /app/app.py --server.address=0.0.0.0 --server.port=8501
+
+volumes:
+  postgres_data:
